@@ -17,6 +17,7 @@ from typing import (
 
 import pydantic
 from asgiref.sync import async_to_sync, sync_to_async
+from django.db import transaction
 from django.http import (
     HttpRequest,
     HttpResponse,
@@ -222,7 +223,16 @@ class Operation:
                 msg = "Did you fail to use functools.wraps() in a decorator?"
                 msg = f"{e.args[0]}: {msg}" if e.args else msg
                 e.args = (msg,) + e.args[1:]
-            return self.api.on_exception(request, e)
+            response = self.api.on_exception(request, e)
+            self._mark_rollback_on_error(response)
+            return response
+
+    def _mark_rollback_on_error(self, response: Any) -> None:
+        if isinstance(response, HttpResponseBase) and response.status_code >= 400:
+            try:
+                transaction.set_rollback(True)
+            except transaction.TransactionManagementError:
+                pass
 
     def _validate_stream_item(self, item: Any, request: HttpRequest) -> str:
         """Validate a single stream item and return serialized JSON string."""
@@ -318,7 +328,9 @@ class Operation:
                 else:
                     result = callback(request)
             except Exception as exc:
-                return self.api.on_exception(request, exc)
+                response = self.api.on_exception(request, exc)
+                self._mark_rollback_on_error(response)
+                return response
 
             if result:
                 request.auth = result  # type: ignore
@@ -493,7 +505,9 @@ class AsyncOperation(Operation):
             result = await self.view_func(request, **values)
             return self._result_to_response(request, result, temporal_response)
         except Exception as e:
-            return self.api.on_exception(request, e)
+            response = self.api.on_exception(request, e)
+            self._mark_rollback_on_error(response)
+            return response
 
     async def _async_stream_response(
         self,
@@ -552,7 +566,9 @@ class AsyncOperation(Operation):
                 else:
                     result = await sync_to_async(callback)(request)
             except Exception as exc:
-                return self.api.on_exception(request, exc)
+                response = self.api.on_exception(request, exc)
+                self._mark_rollback_on_error(response)
+                return response
 
             if result:
                 request.auth = result  # type: ignore
