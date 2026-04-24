@@ -17,7 +17,7 @@ from typing import (
 
 import pydantic
 from asgiref.sync import async_to_sync, sync_to_async
-from django.db import transaction
+from django.db import connections, transaction
 from django.http import (
     HttpRequest,
     HttpResponse,
@@ -223,16 +223,29 @@ class Operation:
                 msg = "Did you fail to use functools.wraps() in a decorator?"
                 msg = f"{e.args[0]}: {msg}" if e.args else msg
                 e.args = (msg,) + e.args[1:]
-            response = self.api.on_exception(request, e)
+            try:
+                response = self.api.on_exception(request, e)
+            except Exception:
+                self._mark_rollback_on_error(None)
+                raise
             self._mark_rollback_on_error(response)
             return response
 
     def _mark_rollback_on_error(self, response: Any) -> None:
-        if isinstance(response, HttpResponseBase) and response.status_code >= 400:
-            try:
-                transaction.set_rollback(True)
-            except transaction.TransactionManagementError:
-                pass
+        if response is None or (
+            isinstance(response, HttpResponseBase) and response.status_code >= 400
+        ):
+            non_atomic_requests = getattr(self.view_func, "_non_atomic_requests", set())
+            for alias in connections:
+                if alias not in non_atomic_requests:
+                    settings_dict = connections.settings[alias]
+                    try:
+                        if settings_dict.get(
+                            "ATOMIC_REQUESTS", False
+                        ) or transaction.get_connection(alias).in_atomic_block:
+                            transaction.set_rollback(True, using=alias)
+                    except Exception:
+                        pass
 
     def _validate_stream_item(self, item: Any, request: HttpRequest) -> str:
         """Validate a single stream item and return serialized JSON string."""
@@ -328,7 +341,11 @@ class Operation:
                 else:
                     result = callback(request)
             except Exception as exc:
-                response = self.api.on_exception(request, exc)
+                try:
+                    response = self.api.on_exception(request, exc)
+                except Exception:
+                    self._mark_rollback_on_error(None)
+                    raise
                 self._mark_rollback_on_error(response)
                 return response
 
@@ -505,7 +522,11 @@ class AsyncOperation(Operation):
             result = await self.view_func(request, **values)
             return self._result_to_response(request, result, temporal_response)
         except Exception as e:
-            response = self.api.on_exception(request, e)
+            try:
+                response = self.api.on_exception(request, e)
+            except Exception:
+                self._mark_rollback_on_error(None)
+                raise
             self._mark_rollback_on_error(response)
             return response
 
@@ -566,7 +587,11 @@ class AsyncOperation(Operation):
                 else:
                     result = await sync_to_async(callback)(request)
             except Exception as exc:
-                response = self.api.on_exception(request, exc)
+                try:
+                    response = self.api.on_exception(request, exc)
+                except Exception:
+                    self._mark_rollback_on_error(None)
+                    raise
                 self._mark_rollback_on_error(response)
                 return response
 
@@ -668,6 +693,15 @@ class PathView:
             # Cookie-based auth (APIKeyCookie) handles CSRF checking separately
             async_view_wrapper.csrf_exempt = True  # type: ignore
 
+            # Propagation of non_atomic_requests:
+            non_atomic_requests = set()
+            for op in self.operations:
+                non_atomic_requests.update(
+                    getattr(op.view_func, "_non_atomic_requests", set())
+                )
+            if non_atomic_requests:
+                async_view_wrapper._non_atomic_requests = non_atomic_requests  # type: ignore
+
             return async_view_wrapper
         else:
             # Create a wrapper for sync view
@@ -679,6 +713,15 @@ class PathView:
             # All django-ninja views are CSRF exempt at Django middleware level
             # Cookie-based auth (APIKeyCookie) handles CSRF checking separately
             sync_view_wrapper.csrf_exempt = True  # type: ignore
+
+            # Propagation of non_atomic_requests:
+            non_atomic_requests = set()
+            for op in self.operations:
+                non_atomic_requests.update(
+                    getattr(op.view_func, "_non_atomic_requests", set())
+                )
+            if non_atomic_requests:
+                sync_view_wrapper._non_atomic_requests = non_atomic_requests  # type: ignore
 
             return sync_view_wrapper
 
@@ -694,9 +737,42 @@ class PathView:
         operation = self._find_operation(request)
         if operation is None:
             return self._not_allowed()
+
+        def _mark_rollback_on_error(response: Any) -> None:
+            if response is None or (
+                isinstance(response, HttpResponseBase) and response.status_code >= 400
+            ):
+                non_atomic_requests = getattr(
+                    operation.view_func, "_non_atomic_requests", set()
+                )
+                for alias in connections:
+                    if alias not in non_atomic_requests:
+                        settings_dict = connections.settings[alias]
+                        try:
+                            if settings_dict.get(
+                                "ATOMIC_REQUESTS", False
+                            ) or transaction.get_connection(alias).in_atomic_block:
+                                transaction.set_rollback(True, using=alias)
+                        except Exception:
+                            pass
+
         if operation.is_async:
-            return await cast(AsyncOperation, operation).run(request, *a, **kw)
-        return await sync_to_async(operation.run)(request, *a, **kw)
+            try:
+                return await cast(AsyncOperation, operation).run(request, *a, **kw)
+            except Exception:
+                _mark_rollback_on_error(None)
+                raise
+
+        # For sync operations called from async view, we need to handle exceptions here
+        # because sync_to_async might not propagate them in a way that Operation.run can
+        # catch if they happen during the transition.
+        # Actually sync_to_async(operation.run) should be fine as Operation.run has its own try/except.
+        # But let's be safe and wrap it.
+        try:
+            return await sync_to_async(operation.run)(request, *a, **kw)
+        except Exception:
+            _mark_rollback_on_error(None)
+            raise
 
     def _find_operation(self, request: HttpRequest) -> Optional[Operation]:
         for op in self.operations:
